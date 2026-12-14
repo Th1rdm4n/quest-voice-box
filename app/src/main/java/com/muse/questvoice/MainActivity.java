@@ -47,7 +47,11 @@ import java.util.Locale;
 import java.util.zip.GZIPInputStream;
 
 /**
- * Quest Voice Box v0.4.0 (eight more effects + intensity/pitch
+ * Quest Voice Box v0.5.0 (cyberpunk UI redesign: rotating voice dial,
+ * big soundboard pads, status strip, collapsible SYSTEM // CONTROLS
+ * panel — see CyberUi / VoiceDialView. GadgetManager/BridgeEngine
+ * byte-identical to v0.3.2; hardware test still pending.
+ * v0.4.0: eight more effects + intensity/pitch
  * sliders; custom soundboard sounds via file picker, decoded and
  * stored as 48 kHz PCM — see CustomSounds. Gadget/bridge plumbing
  * untouched from v0.3.2, whose hardware test is still pending.
@@ -78,7 +82,7 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
     private static final int REQ_PICK_SOUND = 9;
     private static final int LOG_MAX_CHARS = 24000;       // on-screen window
     private static final int FULL_LOG_MAX_CHARS = 1000000; // export buffer
-    private static final String APP_VERSION = "0.4.0";
+    private static final String APP_VERSION = "0.5.0";
 
     // Full log since app start, for export. Screenshots of this app come
     // up blank on the donor phone, so the log leaves as a .txt instead.
@@ -125,7 +129,14 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
     private ScrollView logScroll;
     private Button startButton;
     private Button bridgeButton;
-    private final List<Button> effectButtons = new ArrayList<Button>();
+    private Button muteButton;
+    private TextView statusDot;
+    private VoiceDialView dial;
+    private Button controlsToggle;
+    private LinearLayout controlsPanel;
+    private boolean controlsExpanded = false;
+    private volatile boolean bridgeFailedFlag = false;
+    private volatile int lastNonCleanEffect = 1; // dial center-tap restore
     private CheckBox btCheck;
     private CheckBox routeCheck;
     private CheckBox muteCheck;
@@ -162,6 +173,16 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
     }
 
     // ------------------------------------------------------------------ UI
+    //
+    // v0.5.0 cyberpunk redesign: the main screen belongs to the voice
+    // dial and big soundboard pads (kid in a Quest headset glancing at
+    // the phone — huge targets, neon on near-black). Bridge start/stop,
+    // mute, and a status strip stay pinned at the top; everything else
+    // (profiles, sliders, local mode, compat check, log, notes) lives in
+    // a collapsible SYSTEM // CONTROLS panel below the pads. The panel
+    // auto-expands if the bridge fails, so the log is one glance away.
+
+    private int dp(float v) { return CyberUi.dp(this, v); }
 
     private LinearLayout column() {
         LinearLayout l = new LinearLayout(this);
@@ -169,72 +190,235 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
         return l;
     }
 
-    private TextView label(String text, float sp, int color) {
-        TextView t = new TextView(this);
-        t.setText(text);
-        t.setTextSize(sp);
-        t.setTextColor(color);
-        t.setPadding(0, 18, 0, 6);
-        return t;
+    private LinearLayout row() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.HORIZONTAL);
+        l.setGravity(Gravity.CENTER_VERTICAL);
+        return l;
     }
 
-    private Button button(String text) {
-        Button b = new Button(this);
-        b.setText(text);
-        b.setAllCaps(false);
-        b.setTextColor(Color.WHITE);
-        b.setBackgroundColor(0xFF26303A);
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+    private LinearLayout.LayoutParams matchWrap() {
+        return new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-        p.setMargins(6, 6, 6, 6);
-        b.setLayoutParams(p);
-        return b;
+    }
+
+    private LinearLayout.LayoutParams weighted(float w, int heightPx) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                0, heightPx, w);
+        p.setMargins(dp(5), dp(5), dp(5), dp(5));
+        return p;
+    }
+
+    private TextView label(String text, float sp, int color) {
+        TextView t = CyberUi.body(this, text, sp, color);
+        t.setPadding(0, dp(6), 0, dp(4));
+        return t;
     }
 
     private View buildUi() {
         ScrollView scroll = new ScrollView(this);
+        android.graphics.drawable.GradientDrawable bg =
+                new android.graphics.drawable.GradientDrawable(
+                        android.graphics.drawable.GradientDrawable
+                                .Orientation.TOP_BOTTOM,
+                        new int[]{CyberUi.BG, 0xFF0A0618, CyberUi.BG});
+        scroll.setBackground(bg);
         LinearLayout root = column();
-        root.setPadding(36, 36, 36, 48);
-        root.setBackgroundColor(0xFF101418);
+        root.setPadding(dp(14), dp(16), dp(14), dp(28));
         scroll.addView(root);
 
-        TextView title = label("Quest Voice Box", 28, 0xFFFF8C42);
+        // ---- Header ----
+        TextView title = CyberUi.body(this, "QUEST VOICE BOX", 30, CyberUi.CYAN);
+        title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         title.setGravity(Gravity.CENTER);
+        if (android.os.Build.VERSION.SDK_INT >= 21) title.setLetterSpacing(0.12f);
+        title.setShadowLayer(dp(10), 0, 0, CyberUi.alpha(CyberUi.CYAN, 0x99));
         root.addView(title);
-        TextView sub = label("Voice changer + soundboard for Quest 3 · v" + APP_VERSION,
-                14, 0xFFB8C4CE);
+        TextView sub = CyberUi.body(this,
+                "VOICE CHANGER // SOUNDBOARD // QUEST 3 · v" + APP_VERSION,
+                12, CyberUi.MAGENTA);
+        sub.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         sub.setGravity(Gravity.CENTER);
-        sub.setPadding(0, 0, 0, 10);
+        if (android.os.Build.VERSION.SDK_INT >= 21) sub.setLetterSpacing(0.08f);
+        sub.setPadding(0, dp(2), 0, dp(12));
         root.addView(sub);
 
-        statusView = label("", 15, 0xFFE8EEF2);
-        root.addView(statusView);
+        // ---- Status strip (always visible) ----
+        LinearLayout strip = row();
+        strip.setBackground(CyberUi.panel(this, CyberUi.CYAN, CyberUi.PANEL));
+        strip.setPadding(dp(12), dp(8), dp(12), dp(8));
+        statusDot = CyberUi.body(this, "●", 22, CyberUi.FAINT);
+        statusDot.setPadding(0, 0, dp(10), 0);
+        strip.addView(statusDot);
+        LinearLayout stripText = column();
+        bridgeStatusView = CyberUi.body(this,
+                "Bridge: off. Root required; phone becomes a USB headset "
+                        + "for the Quest.", 15, CyberUi.TEXT);
+        bridgeStatusView.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        stripText.addView(bridgeStatusView);
+        statusView = CyberUi.body(this, "", 13, CyberUi.DIM);
+        stripText.addView(statusView);
+        strip.addView(stripText, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(strip);
 
-        // ---- Bridge section ----
-        root.addView(label("Quest bridge (rooted donor phone)", 17, 0xFFFF8C42));
-        bridgeStatusView = label("Bridge: off. Root required; phone becomes "
-                + "a USB headset for the Quest.", 14, 0xFFB8C4CE);
-        root.addView(bridgeStatusView);
-        bridgeButton = button("▶  Start bridge");
-        bridgeButton.setBackgroundColor(0xFF1E6B3A);
-        bridgeButton.setTextSize(18);
+        // ---- Bridge + mute row ----
+        LinearLayout actionRow = row();
+        bridgeButton = CyberUi.actionButton(this, "▶ START BRIDGE", CyberUi.GREEN);
+        bridgeButton.setLayoutParams(weighted(2f, dp(66)));
         bridgeButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (bridgeRunning) stopBridge();
                 else startBridgeWithPerms();
             }
         });
-        root.addView(bridgeButton);
+        actionRow.addView(bridgeButton);
+        muteButton = CyberUi.actionButton(this, "🎙 MIC ON", CyberUi.CYAN);
+        muteButton.setLayoutParams(weighted(1f, dp(66)));
+        muteButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { setMicMuted(!micMuted); }
+        });
+        actionRow.addView(muteButton);
+        root.addView(actionRow);
 
-        root.addView(label("Gadget profile (applies next bridge start). "
-                + "Quest headset = stereo game audio + mono mic like a real "
-                + "USB headset. If the Quest still won't stream, try the "
-                + "others one at a time and export the log each run.",
-                15, 0xFFB8C4CE));
+        // ---- Voice dial ----
+        root.addView(CyberUi.heading(this, "◢ VOICE DIAL", CyberUi.CYAN));
+        LinearLayout dialRow = row();
+        Button prev = CyberUi.actionButton(this, "◀", CyberUi.MAGENTA);
+        prev.setTextSize(24);
+        prev.setLayoutParams(weighted(0.55f, dp(76)));
+        prev.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { dial.stepBy(-1); }
+        });
+        dialRow.addView(prev);
+        dial = new VoiceDialView(this, VoiceDsp.EFFECTS,
+                new VoiceDialView.Listener() {
+                    @Override public void onVoiceSelected(int index) {
+                        effect = index;
+                        if (index != 0) lastNonCleanEffect = index;
+                    }
+                    @Override public void onCenterTap() {
+                        if (effect != 0) {
+                            lastNonCleanEffect = effect;
+                            effect = 0;
+                        } else {
+                            effect = lastNonCleanEffect;
+                        }
+                        dial.setSelected(effect, true);
+                    }
+                });
+        dial.setSelected(effect, false);
+        LinearLayout.LayoutParams dialParams = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 3.4f);
+        dial.setLayoutParams(dialParams);
+        dialRow.addView(dial);
+        Button next = CyberUi.actionButton(this, "▶", CyberUi.MAGENTA);
+        next.setTextSize(24);
+        next.setLayoutParams(weighted(0.55f, dp(76)));
+        next.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { dial.stepBy(1); }
+        });
+        dialRow.addView(next);
+        root.addView(dialRow);
+        TextView dialHint = label(
+                "Drag the dial to spin · tap center = Clean · tap a name to jump",
+                12, CyberUi.FAINT);
+        dialHint.setGravity(Gravity.CENTER);
+        dialHint.setTypeface(Typeface.MONOSPACE);
+        root.addView(dialHint);
+
+        // ---- Soundboard ----
+        root.addView(CyberUi.heading(this, "◢ SOUNDBOARD", CyberUi.MAGENTA));
+        String[] pads = {"📯\nAir horn", "🎺\nSad trombone", "🌀\nBoing",
+                "🔫\nLaser", "🥁\nRimshot", "🚨\nSiren"};
+        LinearLayout padRow = null;
+        for (int i = 0; i < pads.length; i++) {
+            if (i % 2 == 0) {
+                padRow = row();
+                root.addView(padRow);
+            }
+            final int idx = i;
+            final int accent = CyberUi.PAD_ACCENTS[i % CyberUi.PAD_ACCENTS.length];
+            final Button b = CyberUi.pad(this, pads[i], accent);
+            b.setLayoutParams(weighted(1f, dp(96)));
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    playPad(idx);
+                    flashPad(b, accent, 450);
+                }
+            });
+            padRow.addView(b);
+        }
+
+        customHint = label("", 13, CyberUi.DIM);
+        customHint.setTypeface(Typeface.MONOSPACE);
+        root.addView(customHint);
+        customContainer = column();
+        root.addView(customContainer);
+        final Button addSoundButton = CyberUi.pad(this,
+                "➕  ADD SOUND\nmp3 / wav / ogg / m4a · max 30 s", CyberUi.MAGENTA);
+        addSoundButton.setTextSize(17);
+        LinearLayout.LayoutParams addParams = matchWrap();
+        addParams.height = dp(76);
+        addParams.setMargins(dp(5), dp(5), dp(5), dp(5));
+        addSoundButton.setLayoutParams(addParams);
+        addSoundButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { pickSound(); }
+        });
+        root.addView(addSoundButton);
+        refreshCustomButtons();
+
+        // ---- Collapsible system controls ----
+        controlsToggle = CyberUi.actionButton(this,
+                "⚙ SYSTEM // CONTROLS  ▾", CyberUi.CYAN);
+        LinearLayout.LayoutParams toggleParams = matchWrap();
+        toggleParams.setMargins(dp(5), dp(16), dp(5), dp(5));
+        controlsToggle.setLayoutParams(toggleParams);
+        controlsToggle.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                setControlsExpanded(!controlsExpanded);
+            }
+        });
+        root.addView(controlsToggle);
+
+        controlsPanel = column();
+        controlsPanel.setBackground(
+                CyberUi.panel(this, CyberUi.alpha(CyberUi.CYAN, 0x66),
+                        CyberUi.PANEL));
+        controlsPanel.setPadding(dp(14), dp(4), dp(14), dp(16));
+        LinearLayout.LayoutParams panelParams = matchWrap();
+        panelParams.setMargins(dp(5), dp(2), dp(5), dp(5));
+        controlsPanel.setLayoutParams(panelParams);
+        controlsPanel.setVisibility(View.GONE);
+        root.addView(controlsPanel);
+        buildControlsPanel(controlsPanel);
+
+        TextView footer = label("QUEST VOICE BOX v" + APP_VERSION
+                + " · screen stays on · leaving the app stops the engines",
+                11, CyberUi.FAINT);
+        footer.setGravity(Gravity.CENTER);
+        footer.setTypeface(Typeface.MONOSPACE);
+        footer.setPadding(0, dp(14), 0, 0);
+        root.addView(footer);
+
+        return scroll;
+    }
+
+    /** Everything that isn't dial/pads/bridge: profiles, sliders, local
+     *  mode, compat check, log, notes. */
+    private void buildControlsPanel(LinearLayout root) {
+        root.addView(CyberUi.heading(this, "◢ GADGET PROFILE", CyberUi.CYAN));
+        root.addView(label("Applies next bridge start. Quest headset = "
+                + "stereo game audio + mono mic like a real USB headset. "
+                + "If the Quest still won't stream, try the others one at "
+                + "a time and export the log each run.", 14, CyberUi.DIM));
         profile = loadProfile();
         for (final GadgetManager.Profile prof : GadgetManager.Profile.values()) {
-            Button b = button(prof.label);
+            Button b = CyberUi.optionButton(this, prof.label);
+            LinearLayout.LayoutParams p = matchWrap();
+            p.setMargins(0, dp(4), 0, dp(4));
+            b.setLayoutParams(p);
             b.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     profile = prof;
@@ -250,8 +434,10 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
         }
         refreshProfileButtons();
 
-        root.addView(label("Voice monitor in earbuds (bridge)", 15, 0xFFB8C4CE));
-        root.addView(slider(100, new SeekBar.OnSeekBarChangeListener() {
+        root.addView(CyberUi.heading(this, "◢ MIXER", CyberUi.MAGENTA));
+        root.addView(label("Voice monitor in earbuds (bridge)", 14, CyberUi.DIM));
+        root.addView(slider(100, CyberUi.CYAN,
+                new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar s, int p, boolean u) {
                 monitorGain = p / 200f; // 0..1, default 0.5
             }
@@ -259,47 +445,11 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
             @Override public void onStopTrackingTouch(SeekBar s) { }
         }));
 
-        // ---- Local section ----
-        root.addView(label("Local test mode (no Quest)", 17, 0xFFFF8C42));
-        startButton = button("▶  Start local voice changer");
-        startButton.setBackgroundColor(0xFFB3541E);
-        startButton.setTextSize(18);
-        startButton.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                if (localRunning) stopLocal();
-                else startLocalWithPerms();
-            }
-        });
-        root.addView(startButton);
-
-        root.addView(label("Effect", 17, 0xFFFF8C42));
-        LinearLayout row = null;
-        for (int i = 0; i < VoiceDsp.EFFECTS.length; i++) {
-            if (i % 4 == 0) {
-                row = new LinearLayout(this);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                root.addView(row);
-            }
-            final int idx = i;
-            Button b = button(VoiceDsp.EFFECTS[i]);
-            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-            p.setMargins(6, 6, 6, 6);
-            b.setLayoutParams(p);
-            b.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    effect = idx;
-                    refreshEffectButtons();
-                }
-            });
-            effectButtons.add(b);
-            row.addView(b);
-        }
-
         final TextView intensityLabel = label("Effect intensity: 100%",
-                15, 0xFFB8C4CE);
+                14, CyberUi.DIM);
         root.addView(intensityLabel);
-        SeekBar intensitySlider = slider(100, new SeekBar.OnSeekBarChangeListener() {
+        SeekBar intensitySlider = slider(100, CyberUi.MAGENTA,
+                new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar s, int p, boolean u) {
                 VoiceDsp.setIntensity(p / 100f);
                 intensityLabel.setText("Effect intensity: " + p + "%");
@@ -312,16 +462,17 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
         root.addView(intensitySlider);
 
         final TextView pitchLabel = label("Pitch offset: 0 semitones "
-                + "(pitch effects: Deep/Chipmunk/Demon/Helium/Dark Lord/Ghost)",
-                15, 0xFFB8C4CE);
+                + "(Deep/Chipmunk/Demon/Helium/Dark Lord/Ghost)",
+                14, CyberUi.DIM);
         root.addView(pitchLabel);
-        SeekBar pitchSlider = slider(12, new SeekBar.OnSeekBarChangeListener() {
+        SeekBar pitchSlider = slider(12, CyberUi.YELLOW,
+                new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar s, int p, boolean u) {
                 int semis = p - 12;
                 VoiceDsp.setPitchSemis(semis);
                 pitchLabel.setText("Pitch offset: "
                         + (semis > 0 ? "+" : "") + semis + " semitones "
-                        + "(pitch effects: Deep/Chipmunk/Demon/Helium/Dark Lord/Ghost)");
+                        + "(Deep/Chipmunk/Demon/Helium/Dark Lord/Ghost)");
             }
             @Override public void onStartTrackingTouch(SeekBar s) { }
             @Override public void onStopTrackingTouch(SeekBar s) { }
@@ -330,16 +481,18 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
         pitchSlider.setProgress(12);
         root.addView(pitchSlider);
 
-        root.addView(label("Mic gain", 15, 0xFFB8C4CE));
-        root.addView(slider(100, new SeekBar.OnSeekBarChangeListener() {
+        root.addView(label("Mic gain", 14, CyberUi.DIM));
+        root.addView(slider(100, CyberUi.GREEN,
+                new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar s, int p, boolean u) {
                 micGain = p / 50f;
             }
             @Override public void onStartTrackingTouch(SeekBar s) { }
             @Override public void onStopTrackingTouch(SeekBar s) { }
         }));
-        root.addView(label("Output volume", 15, 0xFFB8C4CE));
-        root.addView(slider(90, new SeekBar.OnSeekBarChangeListener() {
+        root.addView(label("Output volume", 14, CyberUi.DIM));
+        root.addView(slider(90, CyberUi.CYAN,
+                new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar s, int p, boolean u) {
                 outGain = p / 100f;
             }
@@ -372,81 +525,74 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
 
         muteCheck = check("Mute mic (soundboard only)");
         muteCheck.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { micMuted = muteCheck.isChecked(); }
+            @Override public void onClick(View v) {
+                setMicMuted(muteCheck.isChecked());
+            }
         });
         root.addView(muteCheck);
 
-        root.addView(label("Soundboard", 17, 0xFFFF8C42));
-        String[] pads = {"📯 Air horn", "🎺 Sad trombone", "🌀 Boing",
-                "🔫 Laser", "🥁 Rimshot", "🚨 Siren"};
-        LinearLayout padRow = null;
-        for (int i = 0; i < pads.length; i++) {
-            if (i % 2 == 0) {
-                padRow = new LinearLayout(this);
-                padRow.setOrientation(LinearLayout.HORIZONTAL);
-                root.addView(padRow);
+        root.addView(CyberUi.heading(this, "◢ LOCAL TEST MODE", CyberUi.YELLOW));
+        startButton = CyberUi.actionButton(this,
+                "▶ START LOCAL VOICE CHANGER", CyberUi.YELLOW);
+        LinearLayout.LayoutParams startParams = matchWrap();
+        startParams.setMargins(0, dp(4), 0, dp(4));
+        startButton.setLayoutParams(startParams);
+        startButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (localRunning) stopLocal();
+                else startLocalWithPerms();
             }
-            final int idx = i;
-            Button b = button(pads[i]);
-            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-            p.setMargins(6, 6, 6, 6);
-            b.setLayoutParams(p);
-            b.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) { playPad(idx); }
-            });
-            padRow.addView(b);
-        }
-
-        customHint = label("", 14, 0xFFB8C4CE);
-        root.addView(customHint);
-        customContainer = column();
-        root.addView(customContainer);
-        Button addSoundButton = button("➕  Add sound (mp3/wav/ogg/m4a, max 30 s)");
-        addSoundButton.setBackgroundColor(0xFF1E6B3A);
-        addSoundButton.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { pickSound(); }
         });
-        root.addView(addSoundButton);
-        refreshCustomButtons();
+        root.addView(startButton);
 
-        root.addView(label("Check this phone", 17, 0xFFFF8C42));
-        Button checkButton = button("Check kernel / USB audio gadget support");
+        root.addView(CyberUi.heading(this, "◢ CHECK THIS PHONE", CyberUi.CYAN));
+        Button checkButton = CyberUi.actionButton(this,
+                "CHECK KERNEL / USB GADGET SUPPORT", CyberUi.CYAN);
+        checkButton.setTextSize(15);
+        LinearLayout.LayoutParams checkParams = matchWrap();
+        checkParams.setMargins(0, dp(4), 0, dp(4));
+        checkButton.setLayoutParams(checkParams);
         checkButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { runCompatCheck(); }
         });
         root.addView(checkButton);
         checkView = label("Unrooted, Android hides the kernel config from apps, "
                 + "so this may say \"unknown\" — the bridge preflight (as root) "
-                + "is the definitive check.", 14, 0xFFB8C4CE);
+                + "is the definitive check.", 13, CyberUi.DIM);
         checkView.setTextIsSelectable(true);
+        checkView.setTypeface(Typeface.MONOSPACE);
         root.addView(checkView);
 
-        root.addView(label("Bridge log (export it if it fails — screenshots "
-                + "come up blank)", 17, 0xFFFF8C42));
+        root.addView(CyberUi.heading(this, "◢ BRIDGE LOG", CyberUi.GREEN));
+        root.addView(label("Export it if it fails — screenshots come up blank.",
+                13, CyberUi.DIM));
         logScroll = new ScrollView(this);
-        logScroll.setBackgroundColor(0xFF0A0D10);
+        logScroll.setBackground(CyberUi.panel(this,
+                CyberUi.alpha(CyberUi.GREEN, 0x55), 0xFF04070A));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 700);
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(260));
+        lp.setMargins(0, dp(4), 0, dp(6));
         logScroll.setLayoutParams(lp);
         logView = new TextView(this);
-        logView.setTextColor(0xFFB8C4CE);
+        logView.setTextColor(0xFF9FD8B4);
         logView.setTextSize(11);
         logView.setTypeface(Typeface.MONOSPACE);
-        logView.setPadding(16, 16, 16, 16);
+        logView.setPadding(dp(10), dp(10), dp(10), dp(10));
         logView.setTextIsSelectable(true);
         logScroll.addView(logView);
         root.addView(logScroll);
 
-        Button logButton = button("💾  Save / share log (.txt)");
-        logButton.setBackgroundColor(0xFF1E6B3A);
-        logButton.setTextSize(17);
+        Button logButton = CyberUi.actionButton(this,
+                "💾 SAVE / SHARE LOG (.TXT)", CyberUi.GREEN);
+        LinearLayout.LayoutParams logParams = matchWrap();
+        logParams.setMargins(0, dp(4), 0, dp(4));
+        logButton.setLayoutParams(logParams);
         logButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { exportLog(); }
         });
         root.addView(logButton);
 
-        root.addView(label("Notes", 17, 0xFFFF8C42));
+        root.addView(CyberUi.heading(this, "◢ NOTES", CyberUi.MAGENTA));
         root.addView(label(
                 "• Bridge: start it BEFORE plugging into the Quest, or replug after. "
                 + "Newer Horizon OS has no external-mic toggle — it auto-routes. "
@@ -466,15 +612,76 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
                 + "Long-press a custom pad to rename or delete it.\n"
                 + "• Keeps screen on; stops when you leave the app. Stopping the bridge "
                 + "restores normal USB/ADB.",
-                14, 0xFFB8C4CE));
-
-        return scroll;
+                13, CyberUi.DIM));
     }
 
-    private SeekBar slider(int initial, SeekBar.OnSeekBarChangeListener listener) {
+    private void setControlsExpanded(final boolean expanded) {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                controlsExpanded = expanded;
+                if (controlsPanel != null) {
+                    controlsPanel.setVisibility(
+                            expanded ? View.VISIBLE : View.GONE);
+                }
+                if (controlsToggle != null) {
+                    controlsToggle.setText(expanded
+                            ? "⚙ SYSTEM // CONTROLS  ▴"
+                            : "⚙ SYSTEM // CONTROLS  ▾");
+                }
+            }
+        });
+    }
+
+    private void setMicMuted(boolean muted) {
+        micMuted = muted;
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (muteButton != null) {
+                    int accent = micMuted ? CyberUi.RED : CyberUi.CYAN;
+                    muteButton.setText(micMuted ? "🔇 MUTED" : "🎙 MIC ON");
+                    muteButton.setTextColor(accent);
+                    muteButton.setBackground(
+                            CyberUi.padBackground(MainActivity.this, accent));
+                }
+                if (muteCheck != null && muteCheck.isChecked() != micMuted) {
+                    muteCheck.setChecked(micMuted);
+                }
+            }
+        });
+    }
+
+    /** Flood a pad with its accent color while its sound plays. */
+    private void flashPad(final Button b, final int accent, long ms) {
+        final int restoreColor = b.getCurrentTextColor();
+        android.graphics.drawable.GradientDrawable flood =
+                new android.graphics.drawable.GradientDrawable();
+        flood.setColor(accent);
+        flood.setCornerRadius(dp(10));
+        flood.setStroke(Math.max(3, dp(2.5f)), Color.WHITE);
+        b.setBackground(flood);
+        b.setTextColor(CyberUi.BG);
+        b.animate().scaleX(0.96f).scaleY(0.96f).setDuration(70)
+                .withEndAction(new Runnable() {
+                    @Override public void run() {
+                        b.animate().scaleX(1f).scaleY(1f)
+                                .setDuration(140).start();
+                    }
+                }).start();
+        b.postDelayed(new Runnable() {
+            @Override public void run() {
+                b.setBackground(CyberUi.padBackground(MainActivity.this, accent));
+                b.setTextColor(restoreColor);
+            }
+        }, Math.max(250, ms));
+    }
+
+    private SeekBar slider(int initial, int accent,
+            SeekBar.OnSeekBarChangeListener listener) {
         SeekBar s = new SeekBar(this);
         s.setMax(200);
         s.setProgress(initial);
+        CyberUi.tintSlider(s, accent);
+        s.setPadding(dp(8), dp(10), dp(8), dp(10));
         s.setOnSeekBarChangeListener(listener);
         return s;
     }
@@ -482,8 +689,8 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
     private CheckBox check(String text) {
         CheckBox c = new CheckBox(this);
         c.setText(text);
-        c.setTextColor(0xFFE8EEF2);
-        c.setPadding(0, 14, 0, 14);
+        CyberUi.tintCheckBox(c, CyberUi.CYAN);
+        c.setPadding(0, dp(10), 0, dp(10));
         return c;
     }
 
@@ -505,15 +712,14 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
     private void refreshProfileButtons() {
         GadgetManager.Profile[] all = GadgetManager.Profile.values();
         for (int i = 0; i < profileButtons.size() && i < all.length; i++) {
-            profileButtons.get(i).setBackgroundColor(
-                    all[i] == profile ? 0xFF1E6B3A : 0xFF26303A);
+            CyberUi.styleOption(this, profileButtons.get(i),
+                    all[i] == profile, CyberUi.GREEN);
         }
     }
 
+    /** Sync the dial to the current effect (name kept from button-grid era). */
     private void refreshEffectButtons() {
-        for (int i = 0; i < effectButtons.size(); i++) {
-            effectButtons.get(i).setBackgroundColor(i == effect ? 0xFFB3541E : 0xFF26303A);
-        }
+        if (dial != null) dial.setSelected(effect, false);
     }
 
     private void setStatus(final String msg) {
@@ -524,7 +730,15 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
 
     private void setBridgeStatus(final String msg) {
         runOnUiThread(new Runnable() {
-            @Override public void run() { bridgeStatusView.setText(msg); }
+            @Override public void run() {
+                bridgeStatusView.setText(msg);
+                if (statusDot != null) {
+                    statusDot.setTextColor(bridgeFailedFlag ? CyberUi.RED
+                            : bridgeRunning ? CyberUi.GREEN
+                            : bridgeBusy ? CyberUi.YELLOW
+                            : CyberUi.FAINT);
+                }
+            }
         });
     }
 
@@ -681,7 +895,8 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
         if (bridgeRunning || bridgeBusy) return;
         if (localRunning) stopLocal();
         bridgeBusy = true;
-        bridgeButton.setText("⏳ Starting bridge…");
+        bridgeFailedFlag = false;
+        bridgeButton.setText("⏳ STARTING…");
         setBridgeStatus("Bridge: preflight (grant the Magisk root prompt)…");
         new Thread(new Runnable() {
             @Override public void run() {
@@ -724,7 +939,7 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
                 startUdcWatcher(gadgetManager.boundUdc());
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
-                        bridgeButton.setText("⏹  Stop bridge");
+                        bridgeButton.setText("⏹ STOP BRIDGE");
                     }
                 });
                 setBridgeStatus("Bridge: gadget up — plug into the Quest "
@@ -793,17 +1008,20 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
     private void bridgeFailed(String why) {
         bridgeBusy = false;
         bridgeRunning = false;
+        bridgeFailedFlag = true;
         setBridgeStatus("Bridge: FAILED — " + why);
+        // Surface the log: expand SYSTEM // CONTROLS on failure.
+        setControlsExpanded(true);
         logLine("[bridge] FAILED: " + why);
         runOnUiThread(new Runnable() {
-            @Override public void run() { bridgeButton.setText("▶  Start bridge"); }
+            @Override public void run() { bridgeButton.setText("▶ START BRIDGE"); }
         });
     }
 
     private synchronized void stopBridge() {
         if (!bridgeRunning || bridgeBusy) return;
         bridgeBusy = true;
-        bridgeButton.setText("⏳ Stopping bridge…");
+        bridgeButton.setText("⏳ STOPPING…");
         new Thread(new Runnable() {
             @Override public void run() {
                 if (bridgeEngine != null) bridgeEngine.stop();
@@ -812,7 +1030,7 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
                 bridgeBusy = false;
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
-                        bridgeButton.setText("▶  Start bridge");
+                        bridgeButton.setText("▶ START BRIDGE");
                     }
                 });
                 setBridgeStatus("Bridge: off. USB restored to system control.");
@@ -864,7 +1082,7 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
             return;
         }
         localRunning = true;
-        startButton.setText("⏹  Stop local");
+        startButton.setText("⏹ STOP LOCAL");
         localThread = new Thread(new Runnable() {
             @Override public void run() { localLoop(); }
         }, "voice-engine");
@@ -873,7 +1091,7 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
 
     private synchronized void stopLocal() {
         localRunning = false;
-        startButton.setText("▶  Start local voice changer");
+        startButton.setText("▶ START LOCAL VOICE CHANGER");
         Thread t = localThread;
         localThread = null;
         if (t != null) {
@@ -1020,7 +1238,7 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
             audioManager.setMode(AudioManager.MODE_NORMAL);
             runOnUiThread(new Runnable() {
                 @Override public void run() {
-                    startButton.setText("▶  Start local voice changer");
+                    startButton.setText("▶ START LOCAL VOICE CHANGER");
                 }
             });
         }
@@ -1162,25 +1380,28 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
         customContainer.removeAllViews();
         List<CustomSounds.Sound> list = customSounds.list();
         customHint.setText(list.isEmpty()
-                ? "Custom sounds: none yet — add your own below."
-                : "Custom sounds (tap to play, long-press to rename/delete):");
+                ? "// CUSTOM SOUNDS: none yet — add your own below"
+                : "// CUSTOM SOUNDS (tap to play, long-press to rename/delete)");
         LinearLayout row = null;
         for (int i = 0; i < list.size(); i++) {
             if (i % 2 == 0) {
-                row = new LinearLayout(this);
-                row.setOrientation(LinearLayout.HORIZONTAL);
+                row = row();
                 customContainer.addView(row);
             }
             final CustomSounds.Sound sound = list.get(i);
-            Button b = button("🔊 " + sound.name + "  ("
+            final int accent = CyberUi.PAD_ACCENTS[
+                    (i + 2) % CyberUi.PAD_ACCENTS.length];
+            final Button b = CyberUi.pad(this, "🔊\n" + sound.name + "  ("
                     + String.format(Locale.US, "%.1fs",
-                            sound.durationMs / 1000f) + ")");
-            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-            p.setMargins(6, 6, 6, 6);
-            b.setLayoutParams(p);
+                            sound.durationMs / 1000f) + ")", accent);
+            b.setTextSize(17);
+            b.setLayoutParams(weighted(1f, dp(96)));
             b.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) { playCustom(sound); }
+                @Override public void onClick(View v) {
+                    playCustom(sound);
+                    flashPad(b, accent,
+                            Math.min(sound.durationMs, 3000));
+                }
             });
             b.setOnLongClickListener(new View.OnLongClickListener() {
                 @Override public boolean onLongClick(View v) {

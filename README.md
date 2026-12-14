@@ -16,7 +16,7 @@ built-in speakers whenever USB audio is attached.
 
 **Experimental — end-to-end streaming not yet confirmed on hardware.**
 
-As of v0.4.0 (Dec 2026), on a rooted Pixel 7a (Android 13, kernel
+As of v0.5.0 (Dec 2026), on a rooted Pixel 7a (Android 13, kernel
 5.10.107, `CONFIG_USB_CONFIGFS_F_UAC2=y`):
 
 - The bridge starts, the UAC2 gadget binds, ALSA PCMs open, mic is live.
@@ -28,6 +28,11 @@ As of v0.4.0 (Dec 2026), on a rooted Pixel 7a (Android 13, kernel
   pinning, Microsoft OS-descriptor workaround). Confirmation that the
   Quest actually streams both directions is still pending.
 - Local test mode (effects/soundboard on the phone only) works.
+- v0.5.0 is a UI redesign: cyberpunk theme, a rotating dial for voice
+  selection (drag to spin through 16 effects, tap center for Clean),
+  big neon soundboard pads, and secondary controls (profiles, sliders,
+  local mode, log) in a collapsible panel. Gadget/bridge code is
+  unchanged from v0.3.2; the hardware streaming test is still pending.
 
 Expect to debug. The app's exported bridge log ("Save / share log"
 button) is the main diagnostic surface.
@@ -96,6 +101,7 @@ aapt → javac → d8 → zipalign → apksigner. Signing defaults to
 ## Source layout
 
 - `MainActivity.java` — UI, local engine, bridge start/stop, on-screen log.
+- `CyberUi.java` / `VoiceDialView.java` — cyberpunk theme helpers; rotating voice-selector dial (custom Canvas view).
 - `GadgetManager.java` — ConfigFS UAC2 setup/teardown via root shell.
   Approach adapted from
   [Flopster101/usbaudiobridge](https://github.com/Flopster101/usbaudiobridge)
