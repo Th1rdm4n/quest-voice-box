@@ -16,7 +16,7 @@ built-in speakers whenever USB audio is attached.
 
 **Experimental — end-to-end streaming not yet confirmed on hardware.**
 
-As of v0.3.2 (Dec 2026), on a rooted Pixel 7a (Android 13, kernel
+As of v0.4.0 (Dec 2026), on a rooted Pixel 7a (Android 13, kernel
 5.10.107, `CONFIG_USB_CONFIGFS_F_UAC2=y`):
 
 - The bridge starts, the UAC2 gadget binds, ALSA PCMs open, mic is live.
@@ -57,9 +57,16 @@ at 48 kHz — stereo game audio down, mono mic up by default, with
 selectable gadget profiles (stereo mic / mic-only / speaker-only) for
 A/B testing against picky hosts.
 
-- Mic → effects (robot, alien, deep, chipmunk, echo, cave, megaphone) +
-  synthesized soundboard (air horn, sad trombone, boing, laser, rimshot,
-  siren) → Quest mic input.
+- Mic → effects (clean, robot, alien, deep, chipmunk, echo, cave,
+  megaphone, demon, helium, radio, telephone, underwater, dark lord,
+  ghost, 8-bit; intensity + pitch-offset sliders) + soundboard
+  (synthesized air horn, sad trombone, boing, laser, rimshot, siren,
+  plus your own custom sounds) → Quest mic input.
+- **Custom sounds:** "Add sound" picks any audio file
+  (mp3/wav/ogg/m4a/…) via the system file picker; it's decoded,
+  volume-normalized, trimmed to 30 s, and stored in the app as
+  48 kHz PCM. Pads persist across restarts; long-press to rename or
+  delete.
 - Quest game audio → phone → mixed with processed-voice monitor
   (slider/mute) → earbuds.
 - Gadget PCMs are accessed via TinyALSA (vendored, BSD-3) through JNI.
@@ -96,6 +103,7 @@ aapt → javac → d8 → zipalign → apksigner. Signing defaults to
 - `BridgeEngine.java` — full-duplex audio threads, monitor mix, drift
   handling.
 - `VoiceDsp.java` — effects + synthesized soundboard (sample-rate aware).
+- `CustomSounds.java` — custom sound import/decode/storage.
 - `RootShell.java`, `GadgetPcm.java` — su helper; JNI PCM wrapper.
 - `app/src/main/cpp/gadget_pcm.c` — JNI over TinyALSA (BSD-3, vendored
   under `cpp/tinyalsa/` with its LICENSE).

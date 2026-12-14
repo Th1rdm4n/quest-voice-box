@@ -7,12 +7,35 @@ import java.util.Random;
  * (16 kHz for local/BT-mic mode, 48 kHz for the USB gadget bridge).
  * Effects are classic DSP — no AI voices. Pitch shift is a delay-line
  * harmonizer, so Deep/Chipmunk sound gloriously cheap. That's the point.
+ *
+ * v0.4.0: eight more effects (Demon, Helium, Radio, Telephone,
+ * Underwater, Dark Lord, Ghost, 8-bit) plus global intensity (wet/dry)
+ * and pitch-offset controls. The controls are static volatiles set from
+ * the UI so both engines pick them up with no plumbing changes in
+ * BridgeEngine; Dsp reads them per sample (cheap volatile reads).
  */
 public final class VoiceDsp {
 
+    // Indices 0-7 unchanged from v0.1-v0.3 so nothing that remembered
+    // an effect number breaks.
     public static final String[] EFFECTS = {
-            "Clean", "Robot", "Alien", "Deep", "Chipmunk", "Echo", "Cave", "Megaphone"
+            "Clean", "Robot", "Alien", "Deep", "Chipmunk", "Echo", "Cave",
+            "Megaphone", "Demon", "Helium", "Radio", "Telephone",
+            "Underwater", "Dark Lord", "Ghost", "8-bit"
     };
+
+    /** Wet/dry mix for effects, 0..1. 1 = full effect (pre-v0.4 behavior). */
+    private static volatile float intensity = 1f;
+    /** Extra pitch offset in semitones for pitch-based effects, -12..+12. */
+    private static volatile float pitchSemis = 0f;
+
+    public static void setIntensity(float v) {
+        intensity = Math.max(0f, Math.min(1f, v));
+    }
+
+    public static void setPitchSemis(float semis) {
+        pitchSemis = Math.max(-12f, Math.min(12f, semis));
+    }
 
     /** Stateful per-sample effects. One instance per engine run. */
     public static final class Dsp {
@@ -22,6 +45,14 @@ public final class VoiceDsp {
         private final int[] echoPos = new int[3];
         private float lpState;                   // megaphone low-pass
         private float hpPrevIn, hpPrevOut;       // megaphone high-pass
+        // v0.4 filter states (radio/telephone/underwater band-limiting).
+        private float bpHpIn, bpHpOut, bpLp;
+        private double lfoPhase;                 // underwater / ghost tremolo
+        private float env;                       // radio squelch envelope
+        private final Random noise = new Random(1234);
+        // 8-bit sample-and-hold.
+        private float holdVal;
+        private int holdCount;
         // Delay-line pitch shifter (two crossfaded taps).
         private final int pitchW;
         private final float[] pitchBuf;
@@ -37,6 +68,14 @@ public final class VoiceDsp {
         }
 
         public float process(float x, int fx) {
+            if (fx == 0) return x;               // Clean: no wet/dry games
+            float wet = processWet(x, fx);
+            float k = intensity;
+            if (k >= 0.999f) return wet;
+            return x * (1f - k) + wet * k;
+        }
+
+        private float processWet(float x, int fx) {
             if (fx != lastEffect) {
                 lastEffect = fx;
                 java.util.Arrays.fill(pitchBuf, 0f);
@@ -53,8 +92,8 @@ public final class VoiceDsp {
                     float ring = (float) (x * Math.sin(phase));
                     return echo(ring * 1.4f, 0.18f, 0.35f, 0.45f, 0);
                 }
-                case 3: return pitchShift(x, 0.72f);   // Deep
-                case 4: return pitchShift(x, 1.45f);   // Chipmunk
+                case 3: return pitchShift(x, pitchFactor(0.72f));   // Deep
+                case 4: return pitchShift(x, pitchFactor(1.45f));   // Chipmunk
                 case 5: return echo(x, 0.22f, 0.38f, 0.45f, 0);
                 case 6: { // Cave: stacked echoes
                     float y = echo(x, 0.09f, 0.30f, 0.35f, 0);
@@ -68,9 +107,75 @@ public final class VoiceDsp {
                     lpState += 0.35f * (hp - lpState);
                     return softClip(lpState * 3.2f);
                 }
+                case 8: { // Demon: deep pitch + distortion + sub ring
+                    float p = pitchShift(x, pitchFactor(0.55f));
+                    phase += 2 * Math.PI * 40.0 / sr;
+                    float sub = (float) (p * Math.sin(phase));
+                    return softClip(p * 2.4f + sub * 0.7f) * 0.95f;
+                }
+                case 9: // Helium: strong pitch-up
+                    return pitchShift(x, pitchFactor(1.9f));
+                case 10: { // Radio: narrow band + drive + gated hiss
+                    float y = bandLimit(x, 400f, 2800f);
+                    float a = Math.abs(y);
+                    env += (a > env ? 0.02f : 0.0005f) * (a - env);
+                    float gate = env < 0.012f ? 0.15f : 1f;   // squelch
+                    float hiss = (noise.nextFloat() * 2f - 1f) * 0.025f;
+                    return softClip((y * 2.6f + hiss) * gate);
+                }
+                case 11: { // Telephone: clean band-limit, mild drive
+                    float y = bandLimit(x, 300f, 3400f);
+                    return softClip(y * 1.8f);
+                }
+                case 12: { // Underwater: wandering low-pass + slow swell
+                    lfoPhase += 2 * Math.PI * 0.35 / sr;
+                    double fc = 480 + 260 * Math.sin(lfoPhase);
+                    bpLp += lpCoeff((float) fc) * (x - bpLp);
+                    double swell = 0.75 + 0.25 * Math.sin(lfoPhase * 0.7 + 1.3);
+                    return (float) (bpLp * 1.7 * swell);
+                }
+                case 13: { // Dark Lord: deep pitch + short hall
+                    float p = pitchShift(x, pitchFactor(0.62f));
+                    return echo(softClip(p * 1.5f), 0.14f, 0.28f, 0.32f, 0);
+                }
+                case 14: { // Ghost: raised pitch, long echo, slow tremolo
+                    float p = pitchShift(x, pitchFactor(1.25f));
+                    float y = echo(p, 0.28f, 0.45f, 0.5f, 0);
+                    lfoPhase += 2 * Math.PI * 0.6 / sr;
+                    double trem = 0.8 + 0.2 * Math.sin(lfoPhase);
+                    return (float) (y * trem);
+                }
+                case 15: { // 8-bit: sample-hold + coarse quantization
+                    int hold = Math.max(2, sr / 8000);
+                    if (--holdCount <= 0) {
+                        holdCount = hold;
+                        holdVal = Math.round(x * 8f) / 8f;
+                    }
+                    return softClip(holdVal * 1.3f);
+                }
                 default:
                     return x;
             }
+        }
+
+        /** Apply the UI pitch-offset slider (semitones) to a base factor. */
+        private float pitchFactor(float base) {
+            float semis = pitchSemis;
+            if (semis == 0f) return base;
+            return base * (float) Math.pow(2.0, semis / 12.0);
+        }
+
+        private float lpCoeff(float fc) {
+            return (float) (1.0 - Math.exp(-2.0 * Math.PI * fc / sr));
+        }
+
+        /** One-pole high-pass then low-pass; shared bp* state. */
+        private float bandLimit(float x, float hpFc, float lpFc) {
+            float hpA = (float) Math.exp(-2.0 * Math.PI * hpFc / sr);
+            bpHpOut = hpA * (bpHpOut + x - bpHpIn);
+            bpHpIn = x;
+            bpLp += lpCoeff(lpFc) * (bpHpOut - bpLp);
+            return bpLp;
         }
 
         private float echo(float x, float delaySec, float feedback, float mix, int ch) {

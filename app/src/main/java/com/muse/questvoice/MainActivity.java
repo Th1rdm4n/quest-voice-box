@@ -2,7 +2,9 @@ package com.muse.questvoice;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ContentResolver;
+import android.content.DialogInterface;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -25,6 +27,7 @@ import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.CheckBox;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
@@ -44,7 +47,11 @@ import java.util.Locale;
 import java.util.zip.GZIPInputStream;
 
 /**
- * Quest Voice Box v0.3.2 (descriptor hardening for Windows hosts:
+ * Quest Voice Box v0.4.0 (eight more effects + intensity/pitch
+ * sliders; custom soundboard sounds via file picker, decoded and
+ * stored as 48 kHz PCM — see CustomSounds. Gadget/bridge plumbing
+ * untouched from v0.3.2, whose hardware test is still pending.
+ * v0.3.2: descriptor hardening for Windows hosts:
  * explicit bDeviceClass EF/02/01 for the UAC2 IAD, bMaxPacketSize0=64,
  * max_speed forced high-speed to match bcdUSB 0x0200, Microsoft OS
  * descriptor signature neutralized against the configfs
@@ -68,9 +75,10 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
     private static final int FRAME_LOCAL = 320;   // 20 ms @16k
     private static final int REQ_PERMS = 7;
     private static final int REQ_PERMS_BRIDGE = 8;
+    private static final int REQ_PICK_SOUND = 9;
     private static final int LOG_MAX_CHARS = 24000;       // on-screen window
     private static final int FULL_LOG_MAX_CHARS = 1000000; // export buffer
-    private static final String APP_VERSION = "0.3.2";
+    private static final String APP_VERSION = "0.4.0";
 
     // Full log since app start, for export. Screenshots of this app come
     // up blank on the donor phone, so the log leaves as a .txt instead.
@@ -78,6 +86,12 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
     // True while the share sheet is up, so onPause doesn't kill the bridge
     // just because Matthew is sending the log.
     private volatile boolean sharingLog = false;
+    // Same idea for the sound file picker: don't kill the bridge
+    // because Matthew went to pick an mp3.
+    private volatile boolean pickingSound = false;
+    private CustomSounds customSounds;
+    private LinearLayout customContainer;
+    private TextView customHint;
 
     private AudioManager audioManager;
 
@@ -130,6 +144,7 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         audioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
+        customSounds = new CustomSounds(this);
         setContentView(buildUi());
         refreshEffectButtons();
         setStatus("Bridge mode needs the rooted donor phone. "
@@ -281,6 +296,40 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
             row.addView(b);
         }
 
+        final TextView intensityLabel = label("Effect intensity: 100%",
+                15, 0xFFB8C4CE);
+        root.addView(intensityLabel);
+        SeekBar intensitySlider = slider(100, new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p, boolean u) {
+                VoiceDsp.setIntensity(p / 100f);
+                intensityLabel.setText("Effect intensity: " + p + "%");
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) { }
+            @Override public void onStopTrackingTouch(SeekBar s) { }
+        });
+        intensitySlider.setMax(100);
+        intensitySlider.setProgress(100);
+        root.addView(intensitySlider);
+
+        final TextView pitchLabel = label("Pitch offset: 0 semitones "
+                + "(pitch effects: Deep/Chipmunk/Demon/Helium/Dark Lord/Ghost)",
+                15, 0xFFB8C4CE);
+        root.addView(pitchLabel);
+        SeekBar pitchSlider = slider(12, new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p, boolean u) {
+                int semis = p - 12;
+                VoiceDsp.setPitchSemis(semis);
+                pitchLabel.setText("Pitch offset: "
+                        + (semis > 0 ? "+" : "") + semis + " semitones "
+                        + "(pitch effects: Deep/Chipmunk/Demon/Helium/Dark Lord/Ghost)");
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) { }
+            @Override public void onStopTrackingTouch(SeekBar s) { }
+        });
+        pitchSlider.setMax(24);
+        pitchSlider.setProgress(12);
+        root.addView(pitchSlider);
+
         root.addView(label("Mic gain", 15, 0xFFB8C4CE));
         root.addView(slider(100, new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar s, int p, boolean u) {
@@ -349,6 +398,18 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
             padRow.addView(b);
         }
 
+        customHint = label("", 14, 0xFFB8C4CE);
+        root.addView(customHint);
+        customContainer = column();
+        root.addView(customContainer);
+        Button addSoundButton = button("➕  Add sound (mp3/wav/ogg/m4a, max 30 s)");
+        addSoundButton.setBackgroundColor(0xFF1E6B3A);
+        addSoundButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { pickSound(); }
+        });
+        root.addView(addSoundButton);
+        refreshCustomButtons();
+
         root.addView(label("Check this phone", 17, 0xFFFF8C42));
         Button checkButton = button("Check kernel / USB audio gadget support");
         checkButton.setOnClickListener(new View.OnClickListener() {
@@ -400,6 +461,9 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
                 + "Built-in mic + earbuds for listening is better.\n"
                 + "• Battery strap and bridge share the Quest's one USB-C port — "
                 + "a PD+data splitter is needed for both at once.\n"
+                + "• Custom sounds: Add sound picks an audio file, decodes it, "
+                + "normalizes volume, trims to 30 s, and stores it in the app. "
+                + "Long-press a custom pad to rename or delete it.\n"
                 + "• Keeps screen on; stops when you leave the app. Stopping the bridge "
                 + "restores normal USB/ADB.",
                 14, 0xFFB8C4CE));
@@ -821,7 +885,7 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
     @Override
     protected void onPause() {
         super.onPause();
-        if (sharingLog) return; // share sheet up; keep engines running
+        if (sharingLog || pickingSound) return; // sheet/picker up; keep engines running
         if (localRunning) stopLocal();
         if (bridgeRunning) stopBridge();
     }
@@ -830,6 +894,7 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
     protected void onResume() {
         super.onResume();
         sharingLog = false;
+        pickingSound = false;
     }
 
     private void applyBluetoothMicLocal(boolean on) {
@@ -980,7 +1045,25 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
 
     private void playPad(int idx) {
         int sr = bridgeRunning ? GadgetManager.RATE : SR_LOCAL;
-        final float[] samples = VoiceDsp.synthPad(idx, sr);
+        playSamples(VoiceDsp.synthPad(idx, sr));
+    }
+
+    private void playCustom(final CustomSounds.Sound sound) {
+        final int sr = bridgeRunning ? GadgetManager.RATE : SR_LOCAL;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    playSamples(sound.samplesAt(sr));
+                } catch (Exception e) {
+                    logLine("[soundboard] Couldn't load '" + sound.name
+                            + "': " + e.getMessage());
+                }
+            }
+        }, "qvb-custom-load").start();
+    }
+
+    /** Mix samples into the running engine, or one-shot if both are off. */
+    private void playSamples(final float[] samples) {
         if (bridgeRunning || localRunning) {
             synchronized (voices) {
                 voices.add(new Voice(samples));
@@ -1021,6 +1104,117 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
                 }
             }
         }, "pad").start();
+    }
+
+    // ------------------------------------------- custom soundboard sounds
+
+    private void pickSound() {
+        try {
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            pick.addCategory(Intent.CATEGORY_OPENABLE);
+            pick.setType("audio/*");
+            // Don't let onPause stop the bridge just for the picker.
+            pickingSound = true;
+            startActivityForResult(pick, REQ_PICK_SOUND);
+        } catch (Exception e) {
+            pickingSound = false;
+            setStatus("No file picker available: " + e.getMessage());
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_PICK_SOUND) return;
+        pickingSound = false;
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+            return;   // user backed out
+        }
+        final Uri uri = data.getData();
+        setStatus("Importing sound…");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    CustomSounds.ImportResult r =
+                            customSounds.importSound(MainActivity.this, uri);
+                    String msg = "Added '" + r.sound.name + "' ("
+                            + String.format(Locale.US, "%.1f",
+                                    r.sound.durationMs / 1000f)
+                            + " s, from " + r.sourceDesc + ")"
+                            + (r.trimmed
+                               ? " — trimmed to " + CustomSounds.MAX_SECONDS + " s."
+                               : ".");
+                    logLine("[soundboard] " + msg);
+                    setStatus(msg);
+                } catch (Exception e) {
+                    logLine("[soundboard] Import failed: " + e.getMessage());
+                    setStatus("Import failed: " + e.getMessage());
+                }
+                runOnUiThread(new Runnable() {
+                    @Override public void run() { refreshCustomButtons(); }
+                });
+            }
+        }, "qvb-import").start();
+    }
+
+    private void refreshCustomButtons() {
+        if (customContainer == null) return;
+        customContainer.removeAllViews();
+        List<CustomSounds.Sound> list = customSounds.list();
+        customHint.setText(list.isEmpty()
+                ? "Custom sounds: none yet — add your own below."
+                : "Custom sounds (tap to play, long-press to rename/delete):");
+        LinearLayout row = null;
+        for (int i = 0; i < list.size(); i++) {
+            if (i % 2 == 0) {
+                row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                customContainer.addView(row);
+            }
+            final CustomSounds.Sound sound = list.get(i);
+            Button b = button("🔊 " + sound.name + "  ("
+                    + String.format(Locale.US, "%.1fs",
+                            sound.durationMs / 1000f) + ")");
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            p.setMargins(6, 6, 6, 6);
+            b.setLayoutParams(p);
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { playCustom(sound); }
+            });
+            b.setOnLongClickListener(new View.OnLongClickListener() {
+                @Override public boolean onLongClick(View v) {
+                    showCustomSoundDialog(sound);
+                    return true;
+                }
+            });
+            row.addView(b);
+        }
+    }
+
+    private void showCustomSoundDialog(final CustomSounds.Sound sound) {
+        final EditText nameField = new EditText(this);
+        nameField.setText(sound.name);
+        nameField.setSelection(sound.name.length());
+        new AlertDialog.Builder(this)
+                .setTitle("Custom sound")
+                .setView(nameField)
+                .setPositiveButton("Rename", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        customSounds.rename(sound,
+                                nameField.getText().toString());
+                        refreshCustomButtons();
+                    }
+                })
+                .setNeutralButton("Delete", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        customSounds.delete(sound);
+                        logLine("[soundboard] Deleted '" + sound.name + "'.");
+                        refreshCustomButtons();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     // ---------------------------------------------------- compatibility
