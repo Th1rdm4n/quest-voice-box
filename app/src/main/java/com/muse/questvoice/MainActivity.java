@@ -47,7 +47,17 @@ import java.util.Locale;
 import java.util.zip.GZIPInputStream;
 
 /**
- * Quest Voice Box v0.5.1 (descriptor variants: selectable c_sync /
+ * Quest Voice Box v0.5.2 (async-bind guardrail for the one-shot
+ * Quest async test: Dec 14 hardware test proved adaptive sync
+ * streams mic to Windows after reboot, but the Quest routed audio
+ * to USB and opened no streams — leading hypothesis is it wants
+ * async + feedback, which is valid only on the first bridge start
+ * after a reboot. AsyncBindGuard tracks async binds per boot_id,
+ * SYSTEM // CONTROLS shows the count + caveat and a one-tap
+ * REBOOT 7A button, and START BRIDGE strong-confirms when the
+ * descriptor is already corrupted this boot or the count is
+ * unknown. No audio/descriptor behavior changed.
+ * v0.5.1 (descriptor variants: selectable c_sync /
  * OS-descriptor / USB-identity combos in SYSTEM // CONTROLS, after
  * finding the kernel f_uac2 bNumEndpoints increment bug — async
  * feedback corrupts the configuration descriptor a little more on
@@ -87,7 +97,7 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
     private static final int REQ_PICK_SOUND = 9;
     private static final int LOG_MAX_CHARS = 24000;       // on-screen window
     private static final int FULL_LOG_MAX_CHARS = 1000000; // export buffer
-    private static final String APP_VERSION = "0.5.1";
+    private static final String APP_VERSION = "0.5.2";
 
     // Full log since app start, for export. Screenshots of this app come
     // up blank on the donor phone, so the log leaves as a .txt instead.
@@ -126,6 +136,13 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
     private volatile GadgetManager.Variant variant =
             GadgetManager.Variant.ADAPTIVE;
     private final List<Button> variantButtons = new ArrayList<Button>();
+    private TextView asyncGuardView;
+    // Set when the user taps "Proceed anyway" on the boot-guard
+    // dialog; consumed by the next startBridge() thread.
+    private volatile boolean guardrailOverrideOnce = false;
+    // REBOOT 7A tapped while the bridge was running: stop first,
+    // reboot from the stop thread's completion.
+    private volatile boolean pendingRebootAfterStop = false;
     private GadgetManager gadgetManager;
     private BridgeEngine bridgeEngine;
 
@@ -175,6 +192,11 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
                 + " · Android " + Build.VERSION.RELEASE
                 + " (API " + Build.VERSION.SDK_INT + ")"
                 + " · kernel " + System.getProperty("os.version", "unknown"));
+        // Boot-guard header (direct /proc reads, no root prompt):
+        // boot_id + uptime + tracked async binds, so every exported
+        // log shows whether an async start could have been valid.
+        logLine("[boot-guard] " + AsyncBindGuard.snapshot(this, false, null)
+                .describe());
         logLine("Quest Voice Box v" + APP_VERSION + " ready. Native lib loaded: "
                 + GadgetPcm.isLoaded()
                 + (GadgetPcm.isLoaded() ? "" : " (" + GadgetPcm.loadError() + ")"));
@@ -448,10 +470,12 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
                 + "the phone before testing — the kernel's f_uac2 "
                 + "bNumEndpoints bug corrupts the descriptor a little "
                 + "more on every async bind, and only a reboot resets "
-                + "it. After rebooting, Adaptive is the one to try "
-                + "first (Windows, then Quest); it never triggers the "
-                + "bug. Async (v0.5.0 config) is only valid on the "
-                + "first bridge start after a reboot.", 14, CyberUi.DIM));
+                + "it. Adaptive never triggers the bug (proved streaming "
+                + "mic to Windows Dec 14, but the Quest opened no "
+                + "streams on it). Async feedback is the next Quest "
+                + "test and is valid ONLY on the first bridge start "
+                + "after a reboot: reboot → select Async → START "
+                + "BRIDGE once → plug into Quest. Don't stop/start.", 14, CyberUi.DIM));
         variant = loadVariant();
         for (final GadgetManager.Variant var
                 : GadgetManager.Variant.values()) {
@@ -464,6 +488,7 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
                     variant = var;
                     saveVariant(var);
                     refreshVariantButtons();
+                    refreshAsyncGuardUi();
                     logLine("[bridge] Descriptor variant selected: "
                             + var.describe()
                             + (bridgeRunning
@@ -474,6 +499,25 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
             root.addView(b);
         }
         refreshVariantButtons();
+
+        // Async-bind guard status + one-tap reboot (v0.5.2): the
+        // reboot is step 1 of the async test, so it lives right
+        // under the variant picker.
+        asyncGuardView = label("", 13, CyberUi.DIM);
+        asyncGuardView.setTypeface(Typeface.MONOSPACE);
+        asyncGuardView.setPadding(0, dp(8), 0, dp(4));
+        root.addView(asyncGuardView);
+        refreshAsyncGuardUi();
+        Button rebootButton = CyberUi.actionButton(this,
+                "⟳ REBOOT 7A (RESET ASYNC COUNT)", CyberUi.RED);
+        rebootButton.setTextSize(15);
+        LinearLayout.LayoutParams rebootParams = matchWrap();
+        rebootParams.setMargins(0, dp(4), 0, dp(4));
+        rebootButton.setLayoutParams(rebootParams);
+        rebootButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { confirmReboot(); }
+        });
+        root.addView(rebootButton);
 
         root.addView(CyberUi.heading(this, "◢ MIXER", CyberUi.MAGENTA));
         root.addView(label("Voice monitor in earbuds (bridge)", 14, CyberUi.DIM));
@@ -669,6 +713,7 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
                             ? "⚙ SYSTEM // CONTROLS  ▴"
                             : "⚙ SYSTEM // CONTROLS  ▾");
                 }
+                if (expanded) refreshAsyncGuardUi();
             }
         });
     }
@@ -779,6 +824,191 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
             CyberUi.styleOption(this, variantButtons.get(i),
                     all[i] == variant, CyberUi.MAGENTA);
         }
+    }
+
+    /**
+     * Async-bind guard status under the variant picker (v0.5.2).
+     * Direct /proc reads only — never triggers a Magisk prompt just
+     * for opening the panel; the authoritative root read happens at
+     * bridge start. UI thread only.
+     */
+    private void refreshAsyncGuardUi() {
+        if (asyncGuardView == null) return;
+        AsyncBindGuard.Snapshot snap =
+                AsyncBindGuard.snapshot(this, false, null);
+        String status;
+        int color;
+        if (snap.asyncBindCount >= 1) {
+            color = CyberUi.RED;
+            status = "⛔ Descriptor already corrupted this boot "
+                    + "(kernel bNumEndpoints incremented). REBOOT "
+                    + "REQUIRED before any variant can present a valid "
+                    + "descriptor — tap REBOOT 7A below, then start "
+                    + "Async ONCE.";
+        } else if (snap.unknownRisk()) {
+            color = CyberUi.YELLOW;
+            status = "⚠ Count UNKNOWN for this boot: tracking first "
+                    + "saw this boot at uptime "
+                    + AsyncBindGuard.formatUptime(snap.firstSeenUptimeSec)
+                    + ", so an async bind by an earlier version this "
+                    + "boot would not be counted. Reboot before the "
+                    + "async test to be sure it's the first bind.";
+        } else {
+            color = CyberUi.GREEN;
+            status = "✓ No tracked async bind this boot. Async is "
+                    + "valid only on the FIRST bridge start after "
+                    + "reboot — start it once, don't stop/start.";
+        }
+        asyncGuardView.setTextColor(color);
+        asyncGuardView.setText("ASYNC BIND GUARD — boot "
+                + snap.shortBootId() + " · uptime "
+                + AsyncBindGuard.formatUptime(snap.uptimeSec) + "\n"
+                + "Tracked async binds this boot: "
+                + snap.asyncBindCount
+                + " (counter only tracks binds made by v0.5.2+; it "
+                + "cannot see async binds from earlier versions this "
+                + "boot)\n" + status);
+    }
+
+    /**
+     * Strong-confirm dialog when START BRIDGE would present a
+     * known-corrupted (count >= 1, any variant) or possibly-corrupt
+     * (async + unknown count) descriptor. Not a hard block: Matthew
+     * may deliberately test a corrupted descriptor. Called on the
+     * UI thread from the start thread after the root boot read.
+     */
+    private void showGuardrailDialog(final AsyncBindGuard.Snapshot snap,
+                                     final boolean knownCorrupt) {
+        String title = knownCorrupt
+                ? "⛔ Descriptor already corrupted this boot"
+                : "⚠ Async bind count unknown this boot";
+        String msg = knownCorrupt
+                ? "Tracked async binds this boot: "
+                        + snap.asyncBindCount + " (boot "
+                        + snap.shortBootId() + ", uptime "
+                        + AsyncBindGuard.formatUptime(snap.uptimeSec)
+                        + ").\n\nThe kernel's f_uac2 bNumEndpoints count "
+                        + "has already incremented, so this start — "
+                        + "variant " + variant.label + " included — "
+                        + "will present an INVALID configuration "
+                        + "descriptor. The Quest may enumerate but "
+                        + "refuse to stream; Windows will reject it.\n\n"
+                        + "Reboot the 7a first (REBOOT 7A in SYSTEM // "
+                        + "CONTROLS), then start Async exactly once."
+                : "No async binds tracked this boot, but tracking "
+                        + "first saw this boot at uptime "
+                        + AsyncBindGuard.formatUptime(
+                                snap.firstSeenUptimeSec)
+                        + " (boot " + snap.shortBootId()
+                        + "). The counter only tracks binds made by "
+                        + "v0.5.2+ — an async bind by an earlier "
+                        + "version earlier this boot would NOT be "
+                        + "counted, and would already have corrupted "
+                        + "the descriptor.\n\nIf you rebooted after "
+                        + "installing v0.5.2 and this is the first "
+                        + "bridge start since, proceed. Otherwise "
+                        + "reboot first, then start Async exactly once.";
+        logLine("[boot-guard] Guardrail dialog shown: "
+                + (knownCorrupt ? "known-corrupt" : "unknown-count")
+                + " variant=" + variant.name() + " " + snap.describe());
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setMessage(msg)
+                .setPositiveButton("Proceed anyway",
+                        new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        logLine("[boot-guard] User chose PROCEED ANYWAY "
+                                + "despite guardrail warning.");
+                        guardrailOverrideOnce = true;
+                        startBridge();
+                    }
+                })
+                .setNegativeButton("Cancel — reboot first",
+                        new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        logLine("[boot-guard] Start cancelled at "
+                                + "guardrail; reboot first.");
+                        setBridgeStatus("Bridge: start cancelled — "
+                                + "reboot the 7a, then start Async once.");
+                        setControlsExpanded(true);
+                        refreshAsyncGuardUi();
+                    }
+                })
+                .setCancelable(false)
+                .show();
+    }
+
+    /** One-tap reboot (step 1 of the async test), with confirm. */
+    private void confirmReboot() {
+        if (bridgeBusy) {
+            setStatus("Bridge is starting/stopping — wait for it to "
+                    + "settle before rebooting.");
+            logLine("[boot-guard] Reboot tapped while bridge busy; "
+                    + "ignored.");
+            return;
+        }
+        String msg = "Reboot the Pixel 7a now?\n\nThis clears the "
+                + "kernel's corrupted f_uac2 bNumEndpoints count — "
+                + "the mandatory first step before the Async test. "
+                + "After it boots: unlock, open Quest Voice Box, "
+                + "select Async feedback, START BRIDGE once, then "
+                + "plug into the Quest."
+                + (bridgeRunning
+                        ? "\n\nThe bridge is RUNNING — it will be "
+                          + "stopped (USB restored) before rebooting."
+                        : "");
+        new AlertDialog.Builder(this)
+                .setTitle("⟳ Reboot 7a?")
+                .setMessage(msg)
+                .setPositiveButton("Reboot",
+                        new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        requestReboot();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void requestReboot() {
+        if (bridgeRunning) {
+            // Never reboot out from under a running bridge: stop it
+            // (restores USB), reboot from the stop completion.
+            pendingRebootAfterStop = true;
+            logLine("[boot-guard] Reboot requested with bridge "
+                    + "running — stopping bridge first.");
+            setBridgeStatus("Bridge: stopping before reboot…");
+            stopBridge();
+        } else {
+            if (localRunning) stopLocal();
+            doReboot();
+        }
+    }
+
+    private void doReboot() {
+        logLine("[boot-guard] Rebooting 7a via root "
+                + "(svc power reboot)…");
+        setStatus("Rebooting… after boot, select Async and START "
+                + "BRIDGE once.");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                RootShell.Log log = new RootShell.Log() {
+                    @Override public void line(String s) { logLine(s); }
+                };
+                RootShell.Result r =
+                        RootShell.run("svc power reboot", log);
+                // If svc returned, either the reboot is already in
+                // flight (this process is about to die) or it
+                // failed. Give it a few seconds, then fall back to
+                // the reboot command.
+                try { Thread.sleep(5000); }
+                catch (InterruptedException ignored) { }
+                logLine("[boot-guard] Still alive after svc power "
+                        + "reboot (exit=" + r.exit + ") — trying "
+                        + "`reboot` command.");
+                RootShell.run("reboot", log);
+            }
+        }, "qvb-reboot").start();
     }
 
     /** Sync the dial to the current effect (name kept from button-grid era). */
@@ -986,6 +1216,44 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
                             + "USB layout on this device.");
                     return;
                 }
+                // Boot guard (v0.5.2): authoritative root read of
+                // boot_id + tracked async binds BEFORE anything
+                // binds. Known-corrupt (count >= 1) warns for ANY
+                // variant — the incremented static count poisons
+                // adaptive too. Unknown count warns for async, the
+                // one-shot test. Strong confirm, not a hard block.
+                final AsyncBindGuard.Snapshot guard =
+                        AsyncBindGuard.snapshot(MainActivity.this, true, log);
+                logLine("[boot-guard] Start check: variant="
+                        + variant.name() + " c_sync=" + variant.cSync
+                        + " " + guard.describe());
+                final boolean knownCorrupt = guard.asyncBindCount >= 1;
+                final boolean unknownAsync = !knownCorrupt
+                        && "async".equals(variant.cSync)
+                        && guard.unknownRisk();
+                if ((knownCorrupt || unknownAsync)
+                        && !guardrailOverrideOnce) {
+                    bridgeBusy = false;
+                    setBridgeStatus("Bridge: guardrail — "
+                            + (knownCorrupt
+                                    ? "descriptor already corrupted this "
+                                      + "boot; reboot required."
+                                    : "async bind count unknown this "
+                                      + "boot; reboot to be sure."));
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            bridgeButton.setText("▶ START BRIDGE");
+                            refreshAsyncGuardUi();
+                            showGuardrailDialog(guard, knownCorrupt);
+                        }
+                    });
+                    return;
+                }
+                if (guardrailOverrideOnce) {
+                    guardrailOverrideOnce = false;
+                    logLine("[boot-guard] Proceeding despite guardrail "
+                            + "warning (user confirmed).");
+                }
                 setBridgeStatus("Bridge: configuring USB gadget…");
                 int card = gadgetManager.enable(profile, variant);
                 if (card < 0) {
@@ -1004,6 +1272,7 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
                         bridgeButton.setText("⏹ STOP BRIDGE");
+                        refreshAsyncGuardUi();
                     }
                 });
                 setBridgeStatus("Bridge: gadget up — plug into the Quest "
@@ -1078,7 +1347,10 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
         setControlsExpanded(true);
         logLine("[bridge] FAILED: " + why);
         runOnUiThread(new Runnable() {
-            @Override public void run() { bridgeButton.setText("▶ START BRIDGE"); }
+            @Override public void run() {
+                bridgeButton.setText("▶ START BRIDGE");
+                refreshAsyncGuardUi();
+            }
         });
     }
 
@@ -1095,9 +1367,16 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
                         bridgeButton.setText("▶ START BRIDGE");
+                        refreshAsyncGuardUi();
                     }
                 });
                 setBridgeStatus("Bridge: off. USB restored to system control.");
+                if (pendingRebootAfterStop) {
+                    pendingRebootAfterStop = false;
+                    logLine("[boot-guard] Bridge stopped — rebooting "
+                            + "as requested.");
+                    doReboot();
+                }
             }
         }, "qvb-bridge-stop").start();
     }
@@ -1177,6 +1456,7 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
         super.onResume();
         sharingLog = false;
         pickingSound = false;
+        refreshAsyncGuardUi();
     }
 
     private void applyBluetoothMicLocal(boolean on) {

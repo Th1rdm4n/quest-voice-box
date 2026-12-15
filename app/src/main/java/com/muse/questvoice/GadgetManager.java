@@ -163,6 +163,9 @@ public final class GadgetManager {
     private final Context ctx;
     private final RootShell.Log log;
     private String boundUdc = "";
+    // True while enable() runs with c_sync=async, so bindWithRetry()
+    // can record each actual UDC bind with AsyncBindGuard (v0.5.2).
+    private boolean currentVariantAsync = false;
 
     /** UDC name the gadget is bound to (for state polling), or "". */
     public String boundUdc() { return boundUdc; }
@@ -228,19 +231,27 @@ public final class GadgetManager {
                 + "ch, c_chmask=" + profile.cChmask + " game "
                 + profile.gameChannels() + "ch, 48 kHz S16)");
         log.line("[gadget] Descriptor variant: " + variant.describe());
-        // Uptime matters for the bNumEndpoints bug: the corrupted
-        // count accumulates per async bind since boot and only a
-        // reboot resets it. Log it so exported logs show whether
-        // this run could have been the first bind after boot.
+        currentVariantAsync = "async".equals(variant.cSync);
+        // Boot identity + uptime + tracked async binds matter for
+        // the bNumEndpoints bug: the corrupted count accumulates per
+        // async bind since boot and only a reboot resets it. Log all
+        // of it (boot_id read via root here) so exported logs show
+        // whether this run could have been the first bind after
+        // boot. AsyncBindGuard counts v0.5.2+ binds only.
+        AsyncBindGuard.Snapshot guard =
+                AsyncBindGuard.snapshot(ctx, true, log);
+        log.line("[boot-guard] Bridge start: variant=" + variant.name()
+                + " c_sync=" + variant.cSync + " " + guard.describe());
         RootShell.run("cat /proc/uptime", log);
-        if ("async".equals(variant.cSync)) {
+        if (currentVariantAsync) {
             log.line("[gadget] WARNING: async variant increments the "
                     + "kernel's static bNumEndpoints on EVERY bind "
                     + "(f_uac2 bug, fixed upstream Jan 2023, present "
                     + "in 5.10.107). Descriptor is only valid on the "
                     + "first bridge start after a reboot; later starts "
                     + "present an invalid configuration descriptor. "
-                    + "Prefer the adaptive variant.");
+                    + "Tracked async binds already this boot: "
+                    + guard.asyncBindCount + ".");
         }
         saveOriginalState();
 
@@ -482,6 +493,15 @@ public final class GadgetManager {
             String[] lines = r.out.trim().split("\n");
             String current = lines.length > 0 ? lines[lines.length - 1].trim() : "";
             if (current.equals(udc)) {
+                // The gadget actually bound. With c_sync=async the
+                // kernel just incremented its static bNumEndpoints
+                // (f_uac2 bug) — record it now, even if the stick
+                // check below fails and we bind again on retry
+                // (that second bind increments it again, and gets
+                // recorded too). See AsyncBindGuard.
+                if (currentVariantAsync) {
+                    AsyncBindGuard.recordAsyncBind(ctx, log);
+                }
                 sleep(300);
                 if (udcContent().equals(udc)) {
                     boundUdc = udc;

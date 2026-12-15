@@ -16,29 +16,37 @@ built-in speakers whenever USB audio is attached.
 
 **Experimental — end-to-end streaming not yet confirmed on hardware.**
 
-As of v0.5.1 (Dec 2026), on a rooted Pixel 7a (Android 13, kernel
+As of v0.5.2 (Dec 2026), on a rooted Pixel 7a (Android 13, kernel
 5.10.107, `CONFIG_USB_CONFIGFS_F_UAC2=y`):
 
 - The bridge starts, the UAC2 gadget binds, ALSA PCMs open, mic is live.
-- The Quest 3 enumerates the phone as a USB audio device (speakers mute,
-  UDC `state=configured`) but has never opened either audio stream;
-  Windows rejects the gadget as an invalid configuration descriptor
-  (Code 43).
-- **Likely root cause found in v0.5.1:** the kernel f_uac2
-  `bNumEndpoints` increment bug (fixed upstream Jan 2023, commit
-  `2fa89458af99`; present in 5.10.107). With `c_sync=async` (the f_uac2
-  default), every gadget bind increments the static AS-OUT interface
-  `bNumEndpoints` to account for the feedback endpoint — correct only
-  on the first bind since boot, then increasingly wrong, producing an
-  invalid configuration descriptor. Only a reboot resets the count.
-  v0.5.1 adds a **descriptor variant picker** (SYSTEM // CONTROLS):
-  adaptive sync (new default; no feedback endpoint, never triggers the
-  bug — reboot first to clear accumulated corruption), the exact
-  v0.5.0 async config for comparison, and adaptive variants isolating
-  OS descriptors, USB identity (Windows cache), and bcdUSB/power
-  attrs. Variant + full descriptor readback + uptime are logged each
-  start. **Not yet hardware-tested** — confirmation that the Quest
-  actually streams both directions is still pending.
+- **Root cause found in v0.5.1, confirmed on Windows in Dec 2026:**
+  the kernel f_uac2 `bNumEndpoints` increment bug (fixed upstream
+  Jan 2023, commit `2fa89458af99`; present in 5.10.107). With
+  `c_sync=async` (the f_uac2 default), every gadget bind increments
+  the static AS-OUT interface `bNumEndpoints` to account for the
+  feedback endpoint — correct only on the first bind since boot,
+  then increasingly wrong, producing an invalid configuration
+  descriptor. Only a reboot resets the count. v0.5.1 added a
+  **descriptor variant picker** (SYSTEM // CONTROLS): adaptive sync
+  (default; no feedback endpoint, never triggers the bug — reboot
+  first to clear accumulated corruption), the exact v0.5.0 async
+  config, and adaptive variants isolating OS descriptors, USB
+  identity, and bcdUSB/power attrs.
+- Hardware result: **adaptive sync after a reboot streamed mic
+  audio to Windows** steadily. The Quest 3 enumerated the phone
+  (speakers mute, UDC `state=configured`, audio routed to USB) but
+  opened no streams on adaptive — leading hypothesis is the
+  Quest/Android USB audio stack expects async + feedback on the
+  speaker path. **Quest streaming is still unconfirmed.**
+- v0.5.2 is a guardrail release for that one-shot async test
+  (async is valid only on the first bridge start after a reboot):
+  an async-bind counter keyed by boot_id, shown under the variant
+  picker with its caveat (it only tracks v0.5.2+ binds, so reboot
+  after installing), a strong-confirm dialog if the descriptor is
+  already corrupted this boot or the count is unknown, a one-tap
+  reboot button, and boot_id/uptime/count/variant in every log.
+  No audio or descriptor behavior changed.
 - Local test mode (effects/soundboard on the phone only) works.
 - v0.5.0 was a UI redesign: cyberpunk theme, rotating voice dial,
   big neon soundboard pads, collapsible controls panel.
@@ -111,6 +119,8 @@ aapt → javac → d8 → zipalign → apksigner. Signing defaults to
 
 - `MainActivity.java` — UI, local engine, bridge start/stop, on-screen log.
 - `CyberUi.java` / `VoiceDialView.java` — cyberpunk theme helpers; rotating voice-selector dial (custom Canvas view).
+- `AsyncBindGuard.java` — per-boot async-bind counter + guardrail
+  state for the f_uac2 `bNumEndpoints` bug (v0.5.2).
 - `GadgetManager.java` — ConfigFS UAC2 setup/teardown via root shell.
   Approach adapted from
   [Flopster101/usbaudiobridge](https://github.com/Flopster101/usbaudiobridge)
