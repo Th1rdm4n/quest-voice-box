@@ -47,7 +47,12 @@ import java.util.Locale;
 import java.util.zip.GZIPInputStream;
 
 /**
- * Quest Voice Box v0.5.0 (cyberpunk UI redesign: rotating voice dial,
+ * Quest Voice Box v0.5.1 (descriptor variants: selectable c_sync /
+ * OS-descriptor / USB-identity combos in SYSTEM // CONTROLS, after
+ * finding the kernel f_uac2 bNumEndpoints increment bug — async
+ * feedback corrupts the configuration descriptor a little more on
+ * every bind; adaptive sync avoids it. See GadgetManager.Variant.
+ * v0.5.0 cyberpunk UI redesign: rotating voice dial,
  * big soundboard pads, status strip, collapsible SYSTEM // CONTROLS
  * panel — see CyberUi / VoiceDialView. GadgetManager/BridgeEngine
  * byte-identical to v0.3.2; hardware test still pending.
@@ -82,7 +87,7 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
     private static final int REQ_PICK_SOUND = 9;
     private static final int LOG_MAX_CHARS = 24000;       // on-screen window
     private static final int FULL_LOG_MAX_CHARS = 1000000; // export buffer
-    private static final String APP_VERSION = "0.5.0";
+    private static final String APP_VERSION = "0.5.1";
 
     // Full log since app start, for export. Screenshots of this app come
     // up blank on the donor phone, so the log leaves as a .txt instead.
@@ -118,6 +123,9 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
     private volatile GadgetManager.Profile profile =
             GadgetManager.Profile.QUEST_HEADSET;
     private final List<Button> profileButtons = new ArrayList<Button>();
+    private volatile GadgetManager.Variant variant =
+            GadgetManager.Variant.ADAPTIVE;
+    private final List<Button> variantButtons = new ArrayList<Button>();
     private GadgetManager gadgetManager;
     private BridgeEngine bridgeEngine;
 
@@ -434,6 +442,39 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
         }
         refreshProfileButtons();
 
+        root.addView(CyberUi.heading(this, "◢ DESCRIPTOR VARIANT",
+                CyberUi.MAGENTA));
+        root.addView(label("Applies next bridge start. IMPORTANT: reboot "
+                + "the phone before testing — the kernel's f_uac2 "
+                + "bNumEndpoints bug corrupts the descriptor a little "
+                + "more on every async bind, and only a reboot resets "
+                + "it. After rebooting, Adaptive is the one to try "
+                + "first (Windows, then Quest); it never triggers the "
+                + "bug. Async (v0.5.0 config) is only valid on the "
+                + "first bridge start after a reboot.", 14, CyberUi.DIM));
+        variant = loadVariant();
+        for (final GadgetManager.Variant var
+                : GadgetManager.Variant.values()) {
+            Button b = CyberUi.optionButton(this, var.label);
+            LinearLayout.LayoutParams p = matchWrap();
+            p.setMargins(0, dp(4), 0, dp(4));
+            b.setLayoutParams(p);
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    variant = var;
+                    saveVariant(var);
+                    refreshVariantButtons();
+                    logLine("[bridge] Descriptor variant selected: "
+                            + var.describe()
+                            + (bridgeRunning
+                               ? " (stop + start bridge to apply)" : ""));
+                }
+            });
+            variantButtons.add(b);
+            root.addView(b);
+        }
+        refreshVariantButtons();
+
         root.addView(CyberUi.heading(this, "◢ MIXER", CyberUi.MAGENTA));
         root.addView(label("Voice monitor in earbuds (bridge)", 14, CyberUi.DIM));
         root.addView(slider(100, CyberUi.CYAN,
@@ -717,6 +758,29 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
         }
     }
 
+    private GadgetManager.Variant loadVariant() {
+        String name = getSharedPreferences("qvb_ui", MODE_PRIVATE)
+                .getString("variant", GadgetManager.Variant.ADAPTIVE.name());
+        try {
+            return GadgetManager.Variant.valueOf(name);
+        } catch (Exception e) {
+            return GadgetManager.Variant.ADAPTIVE;
+        }
+    }
+
+    private void saveVariant(GadgetManager.Variant var) {
+        getSharedPreferences("qvb_ui", MODE_PRIVATE).edit()
+                .putString("variant", var.name()).apply();
+    }
+
+    private void refreshVariantButtons() {
+        GadgetManager.Variant[] all = GadgetManager.Variant.values();
+        for (int i = 0; i < variantButtons.size() && i < all.length; i++) {
+            CyberUi.styleOption(this, variantButtons.get(i),
+                    all[i] == variant, CyberUi.MAGENTA);
+        }
+    }
+
     /** Sync the dial to the current effect (name kept from button-grid era). */
     private void refreshEffectButtons() {
         if (dial != null) dial.setSelected(effect, false);
@@ -923,7 +987,7 @@ public class MainActivity extends Activity implements BridgeEngine.Controls {
                     return;
                 }
                 setBridgeStatus("Bridge: configuring USB gadget…");
-                int card = gadgetManager.enable(profile);
+                int card = gadgetManager.enable(profile, variant);
                 if (card < 0) {
                     bridgeFailed("gadget setup failed — see log.");
                     return;

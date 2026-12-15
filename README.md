@@ -16,23 +16,32 @@ built-in speakers whenever USB audio is attached.
 
 **Experimental — end-to-end streaming not yet confirmed on hardware.**
 
-As of v0.5.0 (Dec 2026), on a rooted Pixel 7a (Android 13, kernel
+As of v0.5.1 (Dec 2026), on a rooted Pixel 7a (Android 13, kernel
 5.10.107, `CONFIG_USB_CONFIGFS_F_UAC2=y`):
 
 - The bridge starts, the UAC2 gadget binds, ALSA PCMs open, mic is live.
-- The Quest 3 enumerates the phone as a USB audio device (its speakers
-  mute on plug-in), but with earlier builds it never opened either audio
-  stream. v0.3.1 fixed a swapped mono/stereo channel-mask bug (the Quest
-  had never actually been offered the intended mono-mic descriptor), and
-  v0.3.2 hardened the USB descriptors (device class EF/02/01, high-speed
-  pinning, Microsoft OS-descriptor workaround). Confirmation that the
-  Quest actually streams both directions is still pending.
+- The Quest 3 enumerates the phone as a USB audio device (speakers mute,
+  UDC `state=configured`) but has never opened either audio stream;
+  Windows rejects the gadget as an invalid configuration descriptor
+  (Code 43).
+- **Likely root cause found in v0.5.1:** the kernel f_uac2
+  `bNumEndpoints` increment bug (fixed upstream Jan 2023, commit
+  `2fa89458af99`; present in 5.10.107). With `c_sync=async` (the f_uac2
+  default), every gadget bind increments the static AS-OUT interface
+  `bNumEndpoints` to account for the feedback endpoint — correct only
+  on the first bind since boot, then increasingly wrong, producing an
+  invalid configuration descriptor. Only a reboot resets the count.
+  v0.5.1 adds a **descriptor variant picker** (SYSTEM // CONTROLS):
+  adaptive sync (new default; no feedback endpoint, never triggers the
+  bug — reboot first to clear accumulated corruption), the exact
+  v0.5.0 async config for comparison, and adaptive variants isolating
+  OS descriptors, USB identity (Windows cache), and bcdUSB/power
+  attrs. Variant + full descriptor readback + uptime are logged each
+  start. **Not yet hardware-tested** — confirmation that the Quest
+  actually streams both directions is still pending.
 - Local test mode (effects/soundboard on the phone only) works.
-- v0.5.0 is a UI redesign: cyberpunk theme, a rotating dial for voice
-  selection (drag to spin through 16 effects, tap center for Clean),
-  big neon soundboard pads, and secondary controls (profiles, sliders,
-  local mode, log) in a collapsible panel. Gadget/bridge code is
-  unchanged from v0.3.2; the hardware streaming test is still pending.
+- v0.5.0 was a UI redesign: cyberpunk theme, rotating voice dial,
+  big neon soundboard pads, collapsible controls panel.
 
 Expect to debug. The app's exported bridge log ("Save / share log"
 button) is the main diagnostic surface.

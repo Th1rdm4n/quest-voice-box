@@ -73,6 +73,93 @@ public final class GadgetManager {
         public int gameChannels() { return Integer.bitCount(cChmask); }
     }
 
+    /**
+     * Descriptor variants for A/B testing against Windows + Quest.
+     *
+     * Prime suspect (found Dec 14, 2026): kernel f_uac2
+     * bNumEndpoints increment bug, fixed upstream Jan 2023
+     * (commit 2fa89458af99, "usb: gadget: f_uac2: Fix incorrect
+     * increment of bNumEndpoints") — after the Pixel 7a's
+     * 5.10.107-android13 kernel. With c_sync=async (the f_uac2
+     * default, and our v0.2–v0.5.0 config), afunc_bind() does
+     * std_as_out_if1_desc.bNumEndpoints++ on a STATIC descriptor
+     * every time the gadget binds, to account for the feedback
+     * endpoint. First bind since boot: 1->2, correct (data +
+     * feedback). Every later bind: 3, 4, 5... while only 2
+     * endpoints exist — an invalid configuration descriptor.
+     * Windows rejects it outright (Code 43 "Invalid
+     * Configuration Descriptor"); the Quest's Linux host stack
+     * enumerates (speakers mute, UDC state=configured) but the
+     * audio layer plausibly chokes on the same mismatch and
+     * never opens streams. The accumulated count lives in
+     * kernel memory: only a reboot resets it to 1.
+     *
+     * Workaround: c_sync=adaptive. No feedback endpoint, the
+     * increment never runs, bNumEndpoints stays at its static
+     * 1 = data endpoint only, correct across unlimited binds —
+     * PROVIDED the phone reboots first to clear any count
+     * accumulated by earlier async binds. Adaptive sync is a
+     * standard UAC2 mode (host varies packet sizes to match
+     * device clock); Windows usbaudio2 and Android hosts both
+     * support it.
+     *
+     * The other variants isolate the remaining theories
+     * (OS descriptors, Windows device-instance cache,
+     * bcdUSB/power attrs) on top of adaptive, so each test
+     * changes one thing. ASYNC_V050 preserves the exact
+     * v0.5.0 descriptor config for comparison — note it is
+     * only valid on the FIRST bridge start after a reboot.
+     */
+    public enum Variant {
+        ADAPTIVE("Adaptive sync (recommended)",
+                "adaptive", 5, 2, true, "QVB1000",
+                0x1d6b, 0x0104, 0x0248, 0x0200, 0x80, 500, "QVB-0001"),
+        ASYNC_V050("Async feedback (v0.5.0 config)",
+                "async", 5, 2, true, "QVB1000",
+                0x1d6b, 0x0104, 0x0248, 0x0200, 0x80, 500, "QVB-0001"),
+        ADAPTIVE_NO_OSDESC("Adaptive + OS descriptors off",
+                "adaptive", 5, 2, false, null,
+                0x1d6b, 0x0104, 0x0248, 0x0200, 0x80, 500, "QVB-0001"),
+        ADAPTIVE_FRESH_ID("Adaptive + fresh USB identity",
+                "adaptive", 5, 2, true, "QVB1000",
+                0x1209, 0x0001, 0x0251, 0x0200, 0x80, 500, "QVB-0002"),
+        ADAPTIVE_BCD0210("Adaptive + bcdUSB 2.10 / self-powered",
+                "adaptive", 5, 2, true, "QVB1000",
+                0x1d6b, 0x0104, 0x0248, 0x0210, 0xC0, 100, "QVB-0001");
+
+        public final String label;
+        public final String cSync;      // "async" | "adaptive"
+        public final int fbMax;
+        public final int reqNumber;
+        public final boolean osDescUse;
+        public final String qwSign;     // null = don't write
+        public final int idVendor, idProduct, bcdDevice, bcdUSB;
+        public final int bmAttributes, maxPower;
+        public final String serial;
+        Variant(String label, String cSync, int fbMax, int reqNumber,
+                boolean osDescUse, String qwSign,
+                int idVendor, int idProduct, int bcdDevice, int bcdUSB,
+                int bmAttributes, int maxPower, String serial) {
+            this.label = label; this.cSync = cSync; this.fbMax = fbMax;
+            this.reqNumber = reqNumber; this.osDescUse = osDescUse;
+            this.qwSign = qwSign; this.idVendor = idVendor;
+            this.idProduct = idProduct; this.bcdDevice = bcdDevice;
+            this.bcdUSB = bcdUSB; this.bmAttributes = bmAttributes;
+            this.maxPower = maxPower; this.serial = serial;
+        }
+        public String describe() {
+            return label + " [c_sync=" + cSync + " fb_max=" + fbMax
+                    + " req_number=" + reqNumber
+                    + " os_desc/use=" + (osDescUse ? 1 : 0)
+                    + " qw_sign=" + (qwSign == null ? "<untouched>" : qwSign)
+                    + String.format(" VID:PID=%04x:%04x bcdDevice=0x%04x"
+                            + " bcdUSB=0x%04x bmAttributes=0x%02x MaxPower=%d",
+                            idVendor, idProduct, bcdDevice, bcdUSB,
+                            bmAttributes, maxPower)
+                    + " serial=" + serial + "]";
+        }
+    }
+
     private final Context ctx;
     private final RootShell.Log log;
     private String boundUdc = "";
@@ -132,10 +219,29 @@ public final class GadgetManager {
      * the gadget, or -1 on failure (log explains which step).
      */
     public int enable(Profile profile) {
+        return enable(profile, Variant.ADAPTIVE);
+    }
+
+    public int enable(Profile profile, Variant variant) {
         log.line("[gadget] Profile: " + profile.label
                 + " (p_chmask=" + profile.pChmask + " mic " + profile.micChannels()
                 + "ch, c_chmask=" + profile.cChmask + " game "
                 + profile.gameChannels() + "ch, 48 kHz S16)");
+        log.line("[gadget] Descriptor variant: " + variant.describe());
+        // Uptime matters for the bNumEndpoints bug: the corrupted
+        // count accumulates per async bind since boot and only a
+        // reboot resets it. Log it so exported logs show whether
+        // this run could have been the first bind after boot.
+        RootShell.run("cat /proc/uptime", log);
+        if ("async".equals(variant.cSync)) {
+            log.line("[gadget] WARNING: async variant increments the "
+                    + "kernel's static bNumEndpoints on EVERY bind "
+                    + "(f_uac2 bug, fixed upstream Jan 2023, present "
+                    + "in 5.10.107). Descriptor is only valid on the "
+                    + "first bridge start after a reboot; later starts "
+                    + "present an invalid configuration descriptor. "
+                    + "Prefer the adaptive variant.");
+        }
         saveOriginalState();
 
         if (!softUnbind()) {
@@ -155,12 +261,13 @@ public final class GadgetManager {
             "rm -f " + G + "/configs/b.1/f* || true",
             "rmdir " + G + "/functions/uac1.0 2>/dev/null || true",
             "rmdir " + G + "/functions/uac2.0 2>/dev/null || true",
-            // Identity: Linux Foundation VID/PID forces the host to
-            // re-enumerate instead of reusing a cached Pixel descriptor.
-            "echo 0x1d6b > " + G + "/idVendor",
-            "echo 0x0104 > " + G + "/idProduct",
-            "echo 0x0248 > " + G + "/bcdDevice",
-            "echo 0x0200 > " + G + "/bcdUSB",
+            // Identity from the descriptor variant (see Variant):
+            // non-Pixel VID/PID forces the host to re-enumerate
+            // instead of reusing a cached Pixel descriptor.
+            String.format("echo 0x%04x > %s/idVendor", variant.idVendor, G),
+            String.format("echo 0x%04x > %s/idProduct", variant.idProduct, G),
+            String.format("echo 0x%04x > %s/bcdDevice", variant.bcdDevice, G),
+            String.format("echo 0x%04x > %s/bcdUSB", variant.bcdUSB, G),
             // Device class: f_uac2 emits an Interface Association
             // Descriptor grouping its AudioControl + AudioStreaming
             // interfaces. The IAD ECN / ADC spec require the device
@@ -199,8 +306,15 @@ public final class GadgetManager {
             // signature non-Microsoft so Windows ignores OS
             // descriptors entirely and enumerates normally. Original
             // qw_sign/use restored on teardown (MTP needs MSFT100).
-            "printf '%s' 'QVB1000' > " + G + "/os_desc/qw_sign 2>/dev/null || true",
-            "echo 1 > " + G + "/os_desc/use 2>/dev/null || true",
+            // The NO_OSDESC variant instead writes use=0 and leaves
+            // qw_sign untouched, to test whether the stuck-flag
+            // theory matters at all on this host/kernel.
+            variant.qwSign != null
+                    ? "printf '%s' '" + variant.qwSign + "' > " + G
+                            + "/os_desc/qw_sign 2>/dev/null || true"
+                    : "true",
+            "echo " + (variant.osDescUse ? 1 : 0) + " > " + G
+                    + "/os_desc/use 2>/dev/null || true",
             "mkdir -p " + fn,
             // What attrs does this kernel's f_uac2 actually expose?
             // (terminal_type etc. only exist on newer kernels.)
@@ -217,13 +331,20 @@ public final class GadgetManager {
             // the 7a's 5.10 f_uac2 doesn't expose those attrs at all
             // (ls above shows the full set), so v0.3.0's guarded
             // writes silently no-op'd. Feature units unavailable.
-            "echo 2 > " + fn + "/req_number 2>/dev/null || true",
-            // Config power attrs: log what the Pixel HAL left, then
-            // present plain bus-powered 500 mA like a headset dongle.
+            // c_sync is THE variant knob (see Variant): async adds
+            // a feedback endpoint and triggers the bNumEndpoints
+            // increment bug on every bind; adaptive has neither.
+            "echo " + variant.cSync + " > " + fn + "/c_sync 2>/dev/null || true",
+            "echo " + variant.fbMax + " > " + fn + "/fb_max 2>/dev/null || true",
+            "echo " + variant.reqNumber + " > " + fn + "/req_number 2>/dev/null || true",
+            // Config power attrs from the variant; log what the
+            // Pixel HAL left first.
             "cat " + G + "/configs/b.1/bmAttributes " + G
                     + "/configs/b.1/MaxPower 2>/dev/null",
-            "echo 0x80 > " + G + "/configs/b.1/bmAttributes 2>/dev/null || true",
-            "echo 500 > " + G + "/configs/b.1/MaxPower 2>/dev/null || true",
+            String.format("echo 0x%02x > %s/configs/b.1/bmAttributes"
+                    + " 2>/dev/null || true", variant.bmAttributes, G),
+            "echo " + variant.maxPower + " > " + G
+                    + "/configs/b.1/MaxPower 2>/dev/null || true",
             // Read back the effective function config for the log.
             "for a in p_chmask c_chmask p_srate c_srate p_ssize c_ssize"
                     + " c_sync fb_max req_number; do echo -n \"$a=\";"
@@ -231,7 +352,7 @@ public final class GadgetManager {
             "mkdir -p " + G + "/strings/0x409",
             "echo 'Quest Voice Box' > " + G + "/strings/0x409/manufacturer",
             "echo 'Quest Voice Box Mic' > " + G + "/strings/0x409/product",
-            "echo 'QVB-0001' > " + G + "/strings/0x409/serialnumber",
+            "echo '" + variant.serial + "' > " + G + "/strings/0x409/serialnumber",
             "mkdir -p " + G + "/configs/b.1/strings/0x409",
             "echo 'Quest Voice Box' > " + G + "/configs/b.1/strings/0x409/configuration",
             "ln -s " + fn + " " + G + "/configs/b.1/f1",
